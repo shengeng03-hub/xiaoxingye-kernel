@@ -1,0 +1,93 @@
+name: Build ruyi GKI kernel
+
+# Builds the stock-matching GKI kernel for Xiaomi MIX Flip (ruyi)
+# OS4.0.3.0.XNICNXM: ACK android14-6.1 @ g14047afecd8b
+# (6.1.157-android14-11-g14047afecd8b, KMI gen 11, clang r487747c).
+# First build is vanilla GKI: proves the pipeline and exports
+# vmlinux.symvers for the later vendor-module (qcom-cpufreq-hw) build.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-kernel.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        timeout-minutes: 10
+        continue-on-error: true
+        run: |
+          timeout 240 sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          timeout 120 sudo docker image prune -a -f || true
+          df -h
+
+      - name: Install deps and repo tool
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git curl zip unzip bc bison flex libssl-dev libelf-dev dwarves python3
+          mkdir -p ~/bin
+          curl -s https://storage.googleapis.com/git-repo-downloads/repo -o ~/bin/repo
+          chmod +x ~/bin/repo
+          git config --global user.email "builder@ruyi.local"
+          git config --global user.name "ruyi-builder"
+
+      - name: Sync ACK android14-6.1 and pin ruyi commit
+        run: |
+          mkdir -p kernel && cd kernel
+          ~/bin/repo init -u https://android.googlesource.com/kernel/manifest -b common-android14-6.1 --depth=1
+          ~/bin/repo sync -c --no-tags -j"$(nproc)" --fail-fast
+          cd common
+          git checkout 14047afecd8bfcb7685edf2d88bb65bbffa31f25 || { git fetch https://android.googlesource.com/kernel/common 14047afecd8bfcb7685edf2d88bb65bbffa31f25 && git checkout FETCH_HEAD; }
+          git log -1 --oneline
+          test "$(git rev-parse HEAD)" = "14047afecd8bfcb7685edf2d88bb65bbffa31f25"
+          grep -m3 -E '^(VERSION|PATCHLEVEL|SUBLEVEL)' Makefile
+
+      - name: Pin kernel localversion to stock suffix
+        run: |
+          cd kernel/common
+          echo 'Existing LOCALVERSION in gki_defconfig:'
+          grep -n 'LOCALVERSION' arch/arm64/configs/gki_defconfig || echo '(none)'
+          sed -i '/^CONFIG_LOCALVERSION=/d; /^CONFIG_LOCALVERSION_AUTO=/d; /^# CONFIG_LOCALVERSION_AUTO is not set/d' arch/arm64/configs/gki_defconfig
+          sed -i '/^CONFIG_MODULE_SCMVERSION=/d' arch/arm64/configs/gki_defconfig
+          sed -i '/^CONFIG_UAPI_HEADER_TEST=y/a # CONFIG_LOCALVERSION_AUTO is not set' arch/arm64/configs/gki_defconfig
+          grep -n 'LOCALVERSION' arch/arm64/configs/gki_defconfig
+          cat > scripts/setlocalversion <<'EOF'
+          #!/bin/sh
+          printf '%s' "-android14-11-g14047afecd8b-ab16012876"
+          EOF
+          chmod +x scripts/setlocalversion
+          cat scripts/setlocalversion
+          scripts/setlocalversion; echo
+
+      - name: Build kernel_aarch64
+        run: |
+          set -o pipefail
+          cd kernel
+          tools/bazel build //common:kernel_aarch64 2>&1 | tee ~/build.log
+          tail -n 80 ~/build.log
+
+      - name: Collect artifacts
+        if: always()
+        run: |
+          cd kernel
+          mkdir -p "$GITHUB_WORKSPACE/out-artifacts"
+          find bazel-bin/common/kernel_aarch64 -maxdepth 2 -type f | head -60
+          cp bazel-bin/common/kernel_aarch64/Image "$GITHUB_WORKSPACE/out-artifacts/" 2>/dev/null || find bazel-bin -name Image -exec cp {} "$GITHUB_WORKSPACE/out-artifacts/" \;
+          cp bazel-bin/common/kernel_aarch64/vmlinux.symvers "$GITHUB_WORKSPACE/out-artifacts/" 2>/dev/null || find bazel-bin -name vmlinux.symvers -exec cp {} "$GITHUB_WORKSPACE/out-artifacts/" \;
+          cp bazel-bin/common/kernel_aarch64/System.map "$GITHUB_WORKSPACE/out-artifacts/" 2>/dev/null || true
+          find bazel-bin/common/kernel_aarch64 -name "*.config" -exec cp {} "$GITHUB_WORKSPACE/out-artifacts/kernel.config" \; 2>/dev/null || true
+          cp ~/build.log "$GITHUB_WORKSPACE/out-artifacts/build.log" 2>/dev/null || true
+          ls -lh "$GITHUB_WORKSPACE/out-artifacts"
+          strings "$GITHUB_WORKSPACE/out-artifacts/Image" | grep -m1 "Linux version" || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ruyi-gki-kernel
+          path: out-artifacts/
+          retention-days: 14
