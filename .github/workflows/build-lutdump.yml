@@ -1,0 +1,87 @@
+name: Build ruyi LUT dump module
+
+# Builds lutdump.ko (read-only EPSS LUT dump) with Kleaf DDK against
+# ACK android14-6.1 @ g14047afecd8b (ruyi OS4.0.3.0.XNICNXM stock KMI).
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-lutdump.yml'
+      - 'lutdump/**'
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        timeout-minutes: 10
+        continue-on-error: true
+        run: |
+          timeout 240 sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          timeout 120 sudo docker image prune -a -f || true
+          df -h
+
+      - name: Install deps and repo tool
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git curl zip unzip bc bison flex libssl-dev libelf-dev dwarves python3
+          mkdir -p ~/bin
+          curl -s https://storage.googleapis.com/git-repo-downloads/repo -o ~/bin/repo
+          chmod +x ~/bin/repo
+          git config --global user.email "builder@ruyi.local"
+          git config --global user.name "ruyi-builder"
+
+      - name: Sync ACK android14-6.1 and pin ruyi commit
+        run: |
+          mkdir -p ~/ack && cd ~/ack
+          ~/bin/repo init -u https://android.googlesource.com/kernel/manifest -b common-android14-6.1 --depth=1
+          ~/bin/repo sync -c -j8 --no-tags --fail-fast
+          cd common
+          git remote -v
+          REMOTE=$(git remote | head -1)
+          echo "remote: $REMOTE"
+          git fetch --unshallow "$REMOTE" 2>/dev/null || git fetch "$REMOTE" || true
+          git checkout g14047afecd8b || { git fetch https://android.googlesource.com/kernel/common g14047afecd8b && git checkout FETCH_HEAD; }
+          git log -1 --oneline
+          df -h
+
+      - name: Build lutdump module (make)
+        run: |
+          set -o pipefail
+          cd ~/ack
+          tools/bazel build //common:kernel_aarch64_modules_prepare 2>&1 | tee ~/build.log
+          mkdir -p ~/prep
+          tar -xzf bazel-bin/common/kernel_aarch64_modules_prepare/modules_prepare_outdir.tar.gz -C ~/prep
+          ls ~/prep | head -30
+          PREP=$(find -L bazel-bin/common -maxdepth 3 -type d -name "*modules_prepare*" | head -1)
+          echo "PREP=$PREP"
+          ls "$PREP" | head -30
+          ls ~/ack/prebuilts/clang/host/linux-x86/
+          CLANG=$(find ~/ack/prebuilts/clang/host/linux-x86 -maxdepth 4 -path "*/bin/clang" -type f | head -1)
+          echo "CLANG=$CLANG"
+          "$CLANG" --version | head -1
+          CLANG_BIN=$(dirname "$CLANG")
+          echo "CLANG_BIN=$CLANG_BIN"
+          ls -l "$CLANG"
+          export PATH="$CLANG_BIN:$PATH"
+          make -C common O="$HOME/prep" ARCH=arm64 LLVM=1 CC="$CLANG_BIN/clang" LD="$CLANG_BIN/ld.lld" AR="$CLANG_BIN/llvm-ar" NM="$CLANG_BIN/llvm-nm" OBJCOPY="$CLANG_BIN/llvm-objcopy" OBJDUMP="$CLANG_BIN/llvm-objdump" STRIP="$CLANG_BIN/llvm-strip" M="$GITHUB_WORKSPACE/lutdump" modules 2>&1 | tee -a ~/build.log
+          ls -lh "$GITHUB_WORKSPACE/lutdump"
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p ~/out
+          cp "$GITHUB_WORKSPACE/lutdump/lutdump.ko" ~/out/
+          ls -lh ~/out
+          test -f ~/out/lutdump.ko
+          readelf -p .modinfo ~/out/lutdump.ko
+          cp ~/build.log ~/out/build.log 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ruyi-lutdump
+          path: ~/out/
+          retention-days: 7
